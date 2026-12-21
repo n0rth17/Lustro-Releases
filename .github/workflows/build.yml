@@ -1,0 +1,182 @@
+name: Gerar instaladores
+
+# Este ficheiro é IGUAL no Lustro (código) e no Lustro-releases (público). O original é o do Lustro:
+# ao mudá-lo, copiar para o outro (o primeiro passo avisa se estiverem diferentes).
+#
+# Só corre num repositório público, onde o GitHub não cobra minutos:
+#  - hoje, com o Lustro privado: corre-se no Lustro-releases, que vai buscar o código ao Lustro, publica lá
+#    a release (é a que a app encontra) e no fim copia-a para o Lustro;
+#  - quando o Lustro ficar público: corre-se no próprio Lustro, sem mudar nada, e o Lustro-releases deixa de
+#    ser preciso. A app já procura primeiro no Lustro.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Ramo ou etiqueta do Lustro a compilar"
+        default: main
+
+permissions:
+  contents: write
+
+concurrency:
+  group: instaladores
+
+env:
+  CODIGO: n0rth17/Lustro
+
+jobs:
+  # confirma que há acesso ao código e fixa o commit, para os quatro instaladores saírem todos do mesmo
+  preparar:
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.codigo.outputs.sha }}
+      versao: ${{ steps.codigo.outputs.versao }}
+    steps:
+      - id: codigo
+        env:
+          GH_TOKEN: ${{ github.repository == 'n0rth17/Lustro' && github.token || secrets.RELEASES_TOKEN }}
+          REF: ${{ inputs.ref }}
+        run: |
+          if ! SHA=$(gh api "repos/$CODIGO/commits/$REF" --jq .sha); then
+            echo "::error::Sem acesso ao código em $CODIGO (ramo $REF). O segredo RELEASES_TOKEN precisa de 'Contents: Read and write' nesse repositório."
+            exit 1
+          fi
+          ler() { gh api "repos/$CODIGO/contents/$1?ref=$SHA" -H "Accept: application/vnd.github.raw+json"; }
+          V=$(ler src-tauri/tauri.conf.json | jq -r .version)
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "versao=$V" >> "$GITHUB_OUTPUT"
+          echo "Lustro $V, commit $SHA"
+          # compara este workflow com o original
+          ler .github/workflows/build.yml > original.yml
+          gh api "repos/$GITHUB_REPOSITORY/contents/.github/workflows/build.yml?ref=$GITHUB_SHA" -H "Accept: application/vnd.github.raw+json" > este.yml \
+            || curl -fsSL "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/.github/workflows/build.yml" -o este.yml
+          cmp -s original.yml este.yml || echo "::warning::O build.yml daqui é diferente do que está no Lustro. Copia-o de lá."
+
+  build:
+    needs: preparar
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-latest
+            args: --target aarch64-apple-darwin
+            cli-package: "@tauri-apps/cli-darwin-arm64@2.13.1"
+            asset_name: macOS_AppleSilicon
+          - platform: macos-latest
+            args: --target x86_64-apple-darwin
+            cli-package: "@tauri-apps/cli-darwin-arm64@2.13.1"
+            asset_name: macOS_Intel
+          - platform: windows-latest
+            args: ""
+            cli-package: "@tauri-apps/cli-win32-x64-msvc@2.13.1"
+            asset_name: Windows_x64
+          # Windows em ARM (Snapdragon, Surface): compilado nativo para ARM64 no runner x64
+          - platform: windows-latest
+            args: --target aarch64-pc-windows-msvc
+            cli-package: "@tauri-apps/cli-win32-x64-msvc@2.13.1"
+            asset_name: Windows_ARM64
+            rust-targets: aarch64-pc-windows-msvc
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ env.CODIGO }}
+          ref: ${{ needs.preparar.outputs.sha }}
+          token: ${{ github.repository == 'n0rth17/Lustro' && github.token || secrets.RELEASES_TOKEN }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || matrix.rust-targets || '' }}
+
+      # o ring (TLS das atualizações) precisa do clang para compilar para ARM64; o LLVM já vem no runner
+      - name: clang para ARM64
+        if: ${{ matrix.asset_name == 'Windows_ARM64' }}
+        shell: pwsh
+        run: |
+          $llvm = "C:\Program Files\LLVM\bin"
+          if (-not (Test-Path "$llvm\clang.exe")) { choco install llvm -y --no-progress }
+          $llvm | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          & "$llvm\clang.exe" --version
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          key: ${{ matrix.asset_name }}
+
+      - name: Install frontend dependencies
+        run: npm install --include=optional
+
+      # npm is skipping the optional native binding despite the install flag.
+      # Install the runner's exact Tauri CLI binding explicitly.
+      - name: Install Tauri native CLI binding
+        run: npm install --no-save ${{ matrix.cli-package }}
+
+      # Leitor de sensores do Windows (temperatura do CPU): compila-o e junta o instalador do driver PawnIO.
+      # Também na versão ARM64: o mesmo PawnIO_setup.exe instala o driver ARM64 (está no winget para arm64),
+      # e o leitor (x64) corre na emulação do Windows 11 em ARM.
+      - name: Leitor de sensores (Windows)
+        if: ${{ matrix.platform == 'windows-latest' }}
+        shell: pwsh
+        run: |
+          dotnet publish sensores/LustroSensores.csproj -c Release -o src-tauri/sensores
+          Remove-Item src-tauri/sensores/*.pdb, src-tauri/sensores/*.xml -ErrorAction SilentlyContinue
+          Invoke-WebRequest https://github.com/namazso/PawnIO.Setup/releases/latest/download/PawnIO_setup.exe -OutFile src-tauri/sensores/PawnIO_setup.exe
+          Get-ChildItem src-tauri/sensores | Format-Table Name, Length
+
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          # a release é criada no repositório onde isto está a correr
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # assinatura das atualizações automáticas (segredos do repositório)
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tagName: v__VERSION__
+          releaseCommitish: ${{ github.repository == 'n0rth17/Lustro' && needs.preparar.outputs.sha || github.sha }}
+          releaseName: "Lustro v__VERSION__"
+          releaseBody: "Descarrega o instalador correspondente ao teu sistema operativo e arquitetura."
+          releaseDraft: false          # publicada logo, para a app a encontrar
+          includeUpdaterJson: true     # cria o latest.json que a app consulta
+          prerelease: false
+          assetNamePattern: "Lustro_[version]_${{ matrix.asset_name }}[setup][ext]"
+          args: ${{ matrix.args }}
+
+  # Enquanto corre no Lustro-releases, deixa uma cópia da release no Lustro (com o latest.json a apontar para
+  # lá): no dia em que ficar público, a última versão já lá está.
+  copiar-para-o-lustro:
+    needs: [preparar, build]
+    if: ${{ github.repository != 'n0rth17/Lustro' }}
+    runs-on: ubuntu-latest
+    env:
+      TAG: v${{ needs.preparar.outputs.versao }}
+      SHA: ${{ needs.preparar.outputs.sha }}
+    steps:
+      - name: Descarregar os ficheiros da release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D dist
+
+      - name: Apontar o latest.json para o Lustro
+        run: |
+          sed -i "s#github\.com/$GITHUB_REPOSITORY/releases#github.com/$CODIGO/releases#g" dist/latest.json
+          grep -o 'https://[^"]*' dist/latest.json
+
+      - name: Publicar no Lustro
+        env:
+          GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
+        run: |
+          if gh release view "$TAG" -R "$CODIGO" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* -R "$CODIGO" --clobber
+          elif ! gh release create "$TAG" dist/* -R "$CODIGO" --target "$SHA" --title "Lustro $TAG" --latest \
+              --notes "Descarrega o instalador correspondente ao teu sistema operativo e arquitetura."; then
+            echo "::error::Não deu para publicar em $CODIGO. O segredo RELEASES_TOKEN precisa de 'Contents: Read and write' nesse repositório. A app já encontra esta versão; depois de corrigir, usa 'Re-run failed jobs'."
+            exit 1
+          fi
